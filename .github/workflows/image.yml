@@ -1,0 +1,151 @@
+# ceph-csi (cephcsi) image rebuilt on Rocky Linux 9 = x86-64-v2, linux/amd64 + linux/arm64,
+# in GHCR: ghcr.io/<owner>/<repo>. Versions and base images: build.env.
+# Each platform builds natively on its own runner (no QEMU), pushes by digest, then one job
+# creates the multi-arch manifest. A version tag (v3.18.2-el9) publishes that tag;
+# main publishes sha-… and latest; pull requests only build.
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read build.env
+        id: cfg
+        run: |
+          set -a; . ./build.env; set +a
+          for v in CEPHCSI_VERSION BASE_IMAGE FINAL_BASE_IMAGE CEPH_RELEASE_RPM; do
+            echo "$v=${!v}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Checkout ceph-csi ${{ steps.cfg.outputs.CEPHCSI_VERSION }}
+        uses: actions/checkout@v7
+        with:
+          repository: ceph/ceph-csi
+          ref: ${{ steps.cfg.outputs.CEPHCSI_VERSION }}
+          path: ceph-csi
+
+      - name: Upstream commit
+        id: src
+        run: echo "commit=$(git -C ceph-csi rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (upstream Dockerfile, el9 base)
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ceph-csi
+          file: ceph-csi/deploy/cephcsi/image/Dockerfile
+          platforms: ${{ matrix.platform }}
+          pull: true
+          build-args: |
+            CSI_IMAGE_NAME=${{ env.IMAGE }}
+            CSI_IMAGE_VERSION=${{ steps.cfg.outputs.CEPHCSI_VERSION }}
+            GIT_COMMIT=${{ steps.src.outputs.commit }}
+            GO_ARCH=${{ matrix.arch }}
+            BASE_IMAGE=${{ steps.cfg.outputs.BASE_IMAGE }}
+            FINAL_BASE_IMAGE=${{ steps.cfg.outputs.FINAL_BASE_IMAGE }}
+            CEPH_RELEASE_RPM=${{ steps.cfg.outputs.CEPH_RELEASE_RPM }}
+          labels: |
+            org.opencontainers.image.title=cephcsi
+            org.opencontainers.image.description=ceph-csi ${{ steps.cfg.outputs.CEPHCSI_VERSION }} on Rocky Linux 9 (x86-64-v2)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+
+      - name: Smoke test (binary starts, prints its version)
+        if: github.event_name != 'pull_request'
+        run: docker run --rm "${IMAGE}@${{ steps.build.outputs.digest }}" --version
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p /tmp/digests
+          d="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${d#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=tag
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Create multi-arch manifest
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Inspect
+        run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
