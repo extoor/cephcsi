@@ -1,5 +1,7 @@
 # cephcsi (x86-64-v2)
 
+**English** | [Українська](README.uk.md) | [Русский](README.ru.md)
+
 The official [ceph-csi](https://github.com/ceph/ceph-csi) driver image, **rebuilt on Rocky Linux 9** so it runs on
 **x86-64-v2** CPUs. Upstream v3.18.x images are built on Rocky Linux 10, whose baseline is x86-64-v3 (AVX2); on older
 CPUs (e.g. Intel Atom C3758R) every cephcsi container exits with
